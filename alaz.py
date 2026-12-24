@@ -416,6 +416,7 @@ def save_checkpoint(
     *,
     optimizer: torch.optim.Optimizer | None = None,
     training: dict[str, Any] | None = None,
+    scaler: Any | None = None,
 ) -> None:
     checkpoint_path = Path(path)
     checkpoint_path.parent.mkdir(parents=True, exist_ok=True)
@@ -435,6 +436,8 @@ def save_checkpoint(
     if optimizer is not None:
         payload["optimizer_state_dict"] = optimizer.state_dict()
         payload["torch_rng_state"] = torch.get_rng_state()
+    if scaler is not None:
+        payload["grad_scaler_state_dict"] = scaler.state_dict()
     if training is not None:
         payload["training"] = training
     # Kesinti eski kullanılabilir checkpoint'i bozmaz.
@@ -505,6 +508,7 @@ def train_main(argv: list[str] | None = None) -> None:
     parser.add_argument("--preset", choices=tuple(PRESETS), default="1m")
     parser.add_argument("--steps", type=_positive_int, default=5000, help="optimizer adımı")
     parser.add_argument("--batch-size", type=_positive_int, default=32, help="batch içindeki dizi sayısı")
+    parser.add_argument("--grad-accum", type=_positive_int, default=1, help="gradient biriktirme mikro-batch sayısı")
     parser.add_argument("--context", type=_positive_int, default=None, help="preset context uzunluğunu değiştir")
     parser.add_argument("--lr", type=float, default=3e-4, help="AdamW öğrenme oranı")
     parser.add_argument("--warmup-steps", type=int, default=None, help="varsayılan: adımların %%5'i, en çok 200")
@@ -513,7 +517,8 @@ def train_main(argv: list[str] | None = None) -> None:
     parser.add_argument("--eval-iters", type=_positive_int, default=20, help="her değerlendirmedeki batch sayısı")
     parser.add_argument("--checkpoint-minutes", type=float, default=30.0)
     parser.add_argument("--max-hours", type=float, default=None, help="eğitim döngüsünün duvar saati sınırı")
-    parser.add_argument("--precision", choices=("fp32", "bf16"), default="fp32")
+    parser.add_argument("--precision", choices=("fp32", "fp16", "bf16"), default="fp32")
+    parser.add_argument("--compile", action="store_true", help="eğitimde torch.compile ile modeli derle")
     parser.add_argument("--resume", default=None, help="optimizer içeren checkpoint'ten sürdür")
     parser.add_argument("--metrics-out", default=None, help="adım, süre, loss ve throughput JSON çıktısı")
     parser.add_argument("--stop-after-steps", type=_positive_int, default=None, help="takvim değişmeden kısa hız ölçümü için dur")
@@ -581,6 +586,10 @@ def train_main(argv: list[str] | None = None) -> None:
         if min(len(train_ids), len(val_ids)) < config.block_size + 1:
             raise ValueError("Korpus parçaları en az context+1 token içermeli.")
         device = resolve_device(args.device)
+        if args.precision == "fp16" and device.type != "cuda":
+            raise ValueError("fp16 yalnızca CUDA cihazlarında desteklenir; MPS/CPU için fp32 veya bf16 kullanın.")
+        if args.precision == "bf16" and device.type == "cuda" and not torch.cuda.is_bf16_supported():
+            print("Uyarı: Bu GPU doğal bf16 desteklemiyor (ör. T4); hız için --precision fp16 önerilir.", flush=True)
         random.seed(args.seed)
         torch.manual_seed(args.seed)
         if device.type == "cuda":
@@ -590,16 +599,17 @@ def train_main(argv: list[str] | None = None) -> None:
         first_step = 1
         prior_seconds = 0.0
         if args.resume:
-            model, previous_tokenizer, previous = load_checkpoint(args.resume, device)
-            if model.config != config or previous_tokenizer.to_dict() != tokenizer.to_dict():
+            raw_model, previous_tokenizer, previous = load_checkpoint(args.resume, device)
+            if raw_model.config != config or previous_tokenizer.to_dict() != tokenizer.to_dict():
                 raise ValueError("Resume checkpoint mimarisi veya tokenizer eğitim verisiyle uyuşmuyor.")
             first_step = previous["step"] + 1
             prior_seconds = previous.get("training", {}).get("elapsed_seconds", 0.0)
             if first_step > args.steps:
                 raise ValueError("steps resume checkpoint adımından büyük olmalı.")
         else:
-            model = CharacterLanguageModel(config).to(device)
-        actual_parameters = sum(parameter.numel() for parameter in model.parameters())
+            raw_model = CharacterLanguageModel(config).to(device)
+        tokens_per_step = args.batch_size * args.grad_accum * config.block_size
+        actual_parameters = sum(parameter.numel() for parameter in raw_model.parameters())
         target_parameters = {"1m": TARGET_PARAMETERS, "10m": 10_000_000, "25m": 25_000_000}[args.preset]
         difference = actual_parameters - target_parameters
         percent = 100.0 * difference / target_parameters
@@ -613,56 +623,111 @@ def train_main(argv: list[str] | None = None) -> None:
             f"Mimari: katman={config.n_layer}, genişlik={config.n_embd}, "
             f"head={config.n_head}, context={config.block_size}, dropout={config.dropout}"
         )
+        print(
+            f"Batch: mikro={args.batch_size} x grad_accum={args.grad_accum} "
+            f"({tokens_per_step:,} token/adım) | compile: {'açık' if args.compile else 'kapalı'}"
+        )
 
-        optimizer = torch.optim.AdamW(model.parameters(), lr=args.lr)
+        optimizer = torch.optim.AdamW(raw_model.parameters(), lr=args.lr)
+        use_scaler = args.precision == "fp16" and device.type == "cuda"
+        scaler = torch.amp.GradScaler("cuda") if use_scaler else None
         if args.resume:
             if "optimizer_state_dict" not in previous:
                 raise ValueError("Resume checkpoint optimizer durumu içermiyor.")
             optimizer.load_state_dict(previous["optimizer_state_dict"])
+            if scaler is not None and "grad_scaler_state_dict" in previous:
+                scaler.load_state_dict(previous["grad_scaler_state_dict"])
             if "torch_rng_state" in previous:
                 torch.set_rng_state(previous["torch_rng_state"])
+
         def precision_context():
-            return torch.autocast(device_type=device.type, dtype=torch.bfloat16) if args.precision == "bf16" else nullcontext()
+            if args.precision == "bf16":
+                return torch.autocast(device_type=device.type, dtype=torch.bfloat16)
+            if args.precision == "fp16":
+                return torch.autocast(device_type="cuda", dtype=torch.float16)
+            return nullcontext()
 
         def evaluate():
             # Sabit örnekler loss ölçümlerini karşılaştırılabilir kılar.
             with torch.random.fork_rng(devices=[]), precision_context():
                 torch.manual_seed(args.seed + 1)
-                return estimate_loss(model, train_data, val_data, min(args.batch_size, 8), args.eval_iters, device)
+                return estimate_loss(raw_model, train_data, val_data, min(args.batch_size, 8), args.eval_iters, device)
 
         train_loss, val_loss = evaluate()
         print(f"Token: train={len(train_data):,} | val={len(val_data):,}", flush=True)
         print(f"adım {first_step - 1}/{args.steps} | train loss {train_loss:.4f} | val loss {val_loss:.4f} | lr 0 | süre {prior_seconds:.1f} sn", flush=True)
+        train_model: nn.Module = raw_model
+        if args.compile:
+            if device.type != "cuda":
+                print("Uyarı: --compile CUDA dışında yavaş olabilir veya sorun çıkarabilir.", flush=True)
+            train_model = torch.compile(raw_model)
         started = time.perf_counter()
         last_checkpoint = started
         last_lr = 0.0
         step = first_step - 1
+
         def training_metadata():
-            elapsed = time.perf_counter() - started + prior_seconds
-            return {"parameters": actual_parameters, "batch_size": args.batch_size,
-                    "steps": args.steps, "completed_steps": step, "elapsed_seconds": elapsed,
-                    "seconds_per_step": elapsed / max(1, step), "precision": args.precision,
-                    "train_tokens": len(train_data), "val_tokens": len(val_data),
-                    "lr": last_lr, "data": data_metadata}
+            run_elapsed = max(0.0, time.perf_counter() - started)
+            elapsed = run_elapsed + prior_seconds
+            run_steps = max(0, step - first_step + 1)
+            step_time = (run_elapsed / run_steps) if run_steps > 0 else (elapsed / max(1, step))
+            return {
+                "parameters": actual_parameters,
+                "batch_size": args.batch_size,
+                "grad_accum": args.grad_accum,
+                "tokens_per_step": tokens_per_step,
+                "steps": args.steps,
+                "completed_steps": step,
+                "elapsed_seconds": elapsed,
+                "seconds_per_step": step_time,
+                "tokens_per_second": (tokens_per_step / step_time) if step_time > 0 else 0.0,
+                "precision": args.precision,
+                "compiled": bool(args.compile),
+                "train_tokens": len(train_data),
+                "val_tokens": len(val_data),
+                "lr": last_lr,
+                "data": data_metadata,
+            }
 
         def checkpoint():
-            save_checkpoint(args.out, model, tokenizer, step, train_loss, val_loss, args.preset,
-                            optimizer=optimizer, training=training_metadata())
+            save_checkpoint(
+                args.out,
+                raw_model,
+                tokenizer,
+                step,
+                train_loss,
+                val_loss,
+                args.preset,
+                optimizer=optimizer,
+                training=training_metadata(),
+                scaler=scaler,
+            )
 
         for step in range(first_step, args.steps + 1):
-            model.train()
+            raw_model.train()
             lr = learning_rate(step, args.steps, warmup_steps, args.lr)
             last_lr = lr
             for group in optimizer.param_groups:
                 group["lr"] = lr
-            x, y = get_batch(train_data, args.batch_size, config.block_size, device)
             optimizer.zero_grad(set_to_none=True)
-            with precision_context():
-                _, loss = model(x, y)
-            assert loss is not None
-            loss.backward()
-            torch.nn.utils.clip_grad_norm_(model.parameters(), args.grad_clip)
-            optimizer.step()
+            for _ in range(args.grad_accum):
+                x, y = get_batch(train_data, args.batch_size, config.block_size, device)
+                with precision_context():
+                    _, loss = train_model(x, y)
+                assert loss is not None
+                scaled_loss = loss / args.grad_accum
+                if scaler is not None:
+                    scaler.scale(scaled_loss).backward()
+                else:
+                    scaled_loss.backward()
+            if scaler is not None:
+                scaler.unscale_(optimizer)
+            torch.nn.utils.clip_grad_norm_(raw_model.parameters(), args.grad_clip)
+            if scaler is not None:
+                scaler.step(optimizer)
+                scaler.update()
+            else:
+                optimizer.step()
             now = time.perf_counter()
             save_due = now - last_checkpoint >= args.checkpoint_minutes * 60
             stop_due = args.max_hours is not None and now - started >= args.max_hours * 3600
@@ -681,13 +746,18 @@ def train_main(argv: list[str] | None = None) -> None:
             metrics_path = Path(args.metrics_out)
             metrics_path.parent.mkdir(parents=True, exist_ok=True)
             metrics_path.write_text(json.dumps(metrics, ensure_ascii=False, indent=2), encoding="utf-8")
-        print(f"Eğitim süresi: {metrics['elapsed_seconds']:.2f} sn | adım/sn {step / max(0.001, metrics['elapsed_seconds']):.4f}", flush=True)
+        print(
+            f"Eğitim süresi: {metrics['elapsed_seconds']:.2f} sn | "
+            f"adım/sn {1.0 / max(1e-6, metrics['seconds_per_step']):.4f} | "
+            f"token/sn {metrics['tokens_per_second']:,.0f}",
+            flush=True,
+        )
         print(f"Checkpoint kaydedildi: {args.out}", flush=True)
         if args.max_new_tokens == 0:
             return
         prompt_ids = torch.tensor([encoded_prompt], dtype=torch.long, device=device)
-        model.eval()
-        sample = model.generate(
+        raw_model.eval()
+        sample = raw_model.generate(
             prompt_ids,
             args.max_new_tokens,
             temperature=args.temperature,

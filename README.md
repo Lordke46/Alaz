@@ -176,6 +176,20 @@ python -m pytest -q
 Ağsız testler v1 uyumluluğunu, presetlerin gerçek parametre sayısını,
 LR programını, sohbet context/kesme davranışını ve QA/veri karışımını denetler.
 
+## Google Colab ile eğitim
+
+Hazır defter: [notebooks/alaz_colab.ipynb](notebooks/alaz_colab.ipynb)
+([Colab'da aç](https://colab.research.google.com/github/Lordke46/Alaz/blob/main/notebooks/alaz_colab.ipynb)).
+
+- **Otomatik hassasiyet seçimi:** L4/A100 gibi doğal `bf16` destekleyen GPU'larda `--precision bf16`,
+  T4 gibi GPU'larda `--precision fp16` (`GradScaler` ile) kullanılır.
+- **Ek eğitim bayrakları:** `--grad-accum N` (gradient biriktirme) ve `--compile` (`torch.compile`;
+  checkpoint her zaman ham `state_dict` olarak kaydedildiği için `chat.py` ve `generate.py` ile uyumludur).
+- **Veri ve checkpoint kalıcılığı:** Hazır `train.bin`, `val.bin`, `tokenizer.json`, `summary.json`
+  dosyaları Google Drive üzerinde `MyDrive/Alaz/data_v3/` klasöründe tutulabilir (veya defter içindeki
+  opsiyonel adımla resmi Türkçe Vikipedi dump'ından doğrudan Colab'da üretilebilir). Eğitim sırasında
+  veriler hız için yerel SSD'ye kopyalanır, checkpoint'ler ise kesintilere karşı Drive'a kaydedilir.
+
 ## Lisans
 
 - **Kaynak kodu:** [MIT Lisansı](LICENSE) altında paylaşılmaktadır.

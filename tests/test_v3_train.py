@@ -125,3 +125,27 @@ def test_short_bpe_training_and_resume(tmp_path, bpe):
     assert "optimizer_state_dict" in payload
     assert json.loads(metrics.read_text())["completed_steps"] == 3
     assert tokenizer.decode(tokenizer.encode("Türkçe")) == "Türkçe"
+
+
+def test_grad_accum_and_fp16_cpu_validation(tmp_path, bpe):
+    (tmp_path / "tokenizer.json").write_text(json.dumps(bpe.to_dict()), encoding="utf-8")
+    (tmp_path / "summary.json").write_text("{}", encoding="utf-8")
+    tokens = bpe.encode("Kullanıcı: Merhaba\nAlaz: Selam!\n\n") * 16
+    for split in ("train", "val"):
+        np.asarray(tokens, dtype="<u2").tofile(tmp_path / f"{split}.bin")
+    checkpoint = tmp_path / "accum.pt"
+    metrics = tmp_path / "accum_metrics.json"
+    base_args = ["--preset", "25m", "--data-dir", str(tmp_path), "--device", "cpu", "--n-layer", "1",
+                 "--n-embd", "16", "--n-head", "4", "--context", "8", "--batch-size", "2",
+                 "--grad-accum", "2", "--eval-iters", "1", "--eval-interval", "2",
+                 "--max-new-tokens", "0", "--steps", "2", "--out", str(checkpoint),
+                 "--metrics-out", str(metrics)]
+    train_main(base_args)
+    payload = json.loads(metrics.read_text())
+    assert payload["grad_accum"] == 2
+    assert payload["tokens_per_step"] == 32
+    assert payload["tokens_per_second"] > 0
+    assert payload["compiled"] is False
+    load_checkpoint(checkpoint, torch.device("cpu"))
+    with pytest.raises(SystemExit):
+        train_main(base_args + ["--precision", "fp16"])
