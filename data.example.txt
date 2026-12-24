@@ -1,0 +1,7 @@
+Bu dosya yalnızca veri biçimini gösteren, proje için yazılmış kısa bir örnektir.
+Gerçek eğitim korpusu değildir ve herhangi bir dil yeteneği ya da eğitim sonucu
+göstermez. Kendi yazdığınız veya kullanım lisansını kontrol ettiğiniz UTF-8
+metinleri data.txt dosyasına koyabilirsiniz. Alaz, metindeki her Unicode
+karakteri ayrı bir token olarak okur; Türkçe karakterler olduğu gibi korunur.
+Küçük örneklerde doğrulama bölümü context için kısa kalabilir; deneme amacıyla
+eğitim komutunda --context 16 seçin ve üretilen metni model başarısı saymayın.
